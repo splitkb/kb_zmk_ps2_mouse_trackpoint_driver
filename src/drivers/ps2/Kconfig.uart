@@ -19,6 +19,22 @@ config PS2_UART_WRITE_MODE_BLOCKING
     bool "Don't use interrupts for writing data and instead block using timers."
     default n
 
+config PS2_UART_IDLE_RX_OFF
+    bool "Switch the UART receiver off while the PS/2 device is quiet"
+    default n
+    help
+      A running UART receiver keeps the nRF's high frequency clock on, which costs
+      around 600uA. With this option the receiver is switched off once no data
+      arrived for PS2_UART_IDLE_RX_OFF_TIMEOUT_MS. A low power interrupt on the
+      clock line then waits for the device. When the device starts sending, the
+      clock line is held low (inhibited) until the receiver is back on. The PS/2
+      protocol makes the device send the interrupted byte again after that.
+
+config PS2_UART_IDLE_RX_OFF_TIMEOUT_MS
+    int "Time without PS/2 data after which the UART receiver is switched off"
+    default 100
+    depends on PS2_UART_IDLE_RX_OFF
+
 config PS2_UART_ENABLE_PS2_RESEND_CALLBACK
     bool "Notify the PS2 device driver (mouse driver) when the received data is invalid and a resend is requested from the peripheral. This can help the higher level PS2 device driver handle transmission errors with less side-effects, but it requires a forked zephyr. With the ps2-uart driver this option is not really necessary, but is very useful for the ps2-gpio driver."
     default n

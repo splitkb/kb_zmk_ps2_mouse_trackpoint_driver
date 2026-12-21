@@ -14,6 +14,7 @@
 #include <zephyr/drivers/pinctrl.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/pm/device.h>
 
 #include <hal/nrf_uarte.h>
 
@@ -186,6 +187,15 @@ struct ps2_uart_data {
     struct k_work_delayable write_scl_timout;
 
     struct k_work resend_cmd_work;
+
+#if IS_ENABLED(CONFIG_PS2_UART_IDLE_RX_OFF)
+    // Receiver switched off while the device is quiet
+    atomic_t idle_rx_off;
+    atomic_t idle_writing;
+    struct k_mutex idle_lock;
+    struct k_work_delayable idle_rx_off_work;
+    struct k_work idle_rx_wake_work;
+#endif /* IS_ENABLED(CONFIG_PS2_UART_IDLE_RX_OFF) */
 };
 
 static const struct ps2_uart_config ps2_uart_config = {
@@ -226,6 +236,16 @@ static struct k_work_q ps2_uart_work_queue_cb;
  */
 
 int ps2_uart_write_byte(uint8_t byte);
+
+#if IS_ENABLED(CONFIG_PS2_UART_IDLE_RX_OFF)
+static void ps2_uart_idle_rx_kick(void);
+static void ps2_uart_idle_rx_write_start(void);
+static void ps2_uart_idle_rx_write_end(void);
+#else
+static inline void ps2_uart_idle_rx_kick(void) {}
+static inline void ps2_uart_idle_rx_write_start(void) {}
+static inline void ps2_uart_idle_rx_write_end(void) {}
+#endif /* IS_ENABLED(CONFIG_PS2_UART_IDLE_RX_OFF) */
 
 /*
  * Helpers functions
@@ -628,6 +648,8 @@ void ps2_uart_read_process_received_byte(uint8_t byte) {
     } else {
         ps2_uart_data_queue_add(byte);
     }
+
+    ps2_uart_idle_rx_kick();
 }
 
 const char *ps2_uart_read_get_error_str(int err) {
@@ -774,6 +796,8 @@ int ps2_uart_write_byte(uint8_t byte) {
 
     k_mutex_lock(&ps2_uart_write_mutex, K_FOREVER);
 
+    ps2_uart_idle_rx_write_start();
+
     for (int i = 0; i < PS2_UART_WRITE_MAX_RETRY; i++) {
         if (i > 0) {
             LOG_WRN("Attempting write re-try #%d of %d...", i + 1, PS2_UART_WRITE_MAX_RETRY);
@@ -795,6 +819,9 @@ int ps2_uart_write_byte(uint8_t byte) {
     }
 
     LOG_DBG("END WRITE: 0x%x\n", byte);
+
+    ps2_uart_idle_rx_write_end();
+
     k_mutex_unlock(&ps2_uart_write_mutex);
 
     return err;
@@ -1119,6 +1146,162 @@ void ps2_uart_write_finish(bool successful, char *descr) {
 }
 
 /*
+ * Switching the UART receiver off while the device is quiet
+ */
+
+#if IS_ENABLED(CONFIG_PS2_UART_IDLE_RX_OFF)
+
+// Hold the clock line low. The device can't start sending and aborts a byte it
+// already started, to send it again once the line is released.
+static void ps2_uart_idle_rx_inhibit(void) {
+    ps2_uart_configure_pin_scl((GPIO_OUTPUT_LOW), "output low");
+}
+
+static void ps2_uart_idle_rx_release(void) { ps2_uart_configure_pin_scl_input(); }
+
+// Restarts the receiver. Returns true if it was off.
+static bool ps2_uart_idle_rx_on(void) {
+    struct ps2_uart_data *data = &ps2_uart_data;
+    const struct ps2_uart_config *config = &ps2_uart_config;
+
+    if (!atomic_cas(&data->idle_rx_off, 1, 0)) {
+        return false;
+    }
+
+    ps2_uart_set_scl_callback_enabled(false);
+
+    int err = pm_device_action_run(config->uart_dev, PM_DEVICE_ACTION_RESUME);
+    if (err && err != -EALREADY) {
+        LOG_ERR("Could not switch the UART receiver back on: %d", err);
+    }
+
+    ps2_uart_set_mode_read();
+
+    return true;
+}
+
+static void ps2_uart_idle_rx_off_work_handler(struct k_work *work) {
+    struct ps2_uart_data *data = &ps2_uart_data;
+    const struct ps2_uart_config *config = &ps2_uart_config;
+
+    k_mutex_lock(&data->idle_lock, K_FOREVER);
+
+    // Only while the device streams to the callback. During commands and their
+    // responses the receiver stays on; finishing them schedules this work again.
+    if (atomic_get(&data->idle_rx_off) || atomic_get(&data->idle_writing) ||
+        data->write_awaits_resp || !data->callback_enabled) {
+
+        k_mutex_unlock(&data->idle_lock);
+        return;
+    }
+
+    // Keep the device from starting a byte while the receiver goes off
+    ps2_uart_idle_rx_inhibit();
+    k_busy_wait(PS2_UART_TIMING_SCL_INHIBITION_MIN);
+
+    int err = pm_device_action_run(config->uart_dev, PM_DEVICE_ACTION_SUSPEND);
+    if (err && err != -EALREADY) {
+        LOG_ERR("Could not switch the UART receiver off: %d", err);
+        ps2_uart_idle_rx_release();
+        k_mutex_unlock(&data->idle_lock);
+        return;
+    }
+
+    atomic_set(&data->idle_rx_off, 1);
+
+    // Release the clock and wake up as soon as the device pulls it low. A level
+    // interrupt uses the low power GPIO sense, unlike an edge interrupt.
+    ps2_uart_idle_rx_release();
+    gpio_pin_interrupt_configure_dt(&config->scl_gpio, GPIO_INT_LEVEL_LOW);
+
+    LOG_DBG("UART receiver switched off");
+
+    k_mutex_unlock(&data->idle_lock);
+}
+
+static void ps2_uart_idle_rx_wake_work_handler(struct k_work *work) {
+    struct ps2_uart_data *data = &ps2_uart_data;
+
+    k_mutex_lock(&data->idle_lock, K_FOREVER);
+
+    // The clock is held low since the interrupt. A write may have switched
+    // the receiver on in the meantime and then owns the clock line.
+    if (ps2_uart_idle_rx_on()) {
+        k_busy_wait(PS2_UART_TIMING_SCL_INHIBITION_MIN);
+        ps2_uart_idle_rx_release();
+
+        LOG_DBG("UART receiver switched on");
+    }
+
+    k_mutex_unlock(&data->idle_lock);
+
+    ps2_uart_idle_rx_kick();
+}
+
+// Called from the SCL interrupt while the receiver is off
+static void ps2_uart_idle_rx_wake_isr(void) {
+    struct ps2_uart_data *data = &ps2_uart_data;
+
+    // A level interrupt keeps firing while the clock is low
+    ps2_uart_set_scl_callback_enabled(false);
+    ps2_uart_idle_rx_inhibit();
+
+    k_work_submit_to_queue(&ps2_uart_work_queue_cb, &data->idle_rx_wake_work);
+}
+
+// (Re)start the countdown to switching the receiver off
+static void ps2_uart_idle_rx_kick(void) {
+    struct ps2_uart_data *data = &ps2_uart_data;
+
+    k_work_reschedule_for_queue(&ps2_uart_work_queue_cb, &data->idle_rx_off_work,
+                                K_MSEC(CONFIG_PS2_UART_IDLE_RX_OFF_TIMEOUT_MS));
+}
+
+static void ps2_uart_idle_rx_write_start(void) {
+    struct ps2_uart_data *data = &ps2_uart_data;
+
+    k_mutex_lock(&data->idle_lock, K_FOREVER);
+    atomic_set(&data->idle_writing, 1);
+    ps2_uart_idle_rx_on();
+    k_mutex_unlock(&data->idle_lock);
+}
+
+static void ps2_uart_idle_rx_write_end(void) {
+    struct ps2_uart_data *data = &ps2_uart_data;
+
+    atomic_set(&data->idle_writing, 0);
+    ps2_uart_idle_rx_kick();
+}
+
+static void ps2_uart_idle_rx_init(void) {
+    struct ps2_uart_data *data = &ps2_uart_data;
+
+    k_mutex_init(&data->idle_lock);
+    k_work_init_delayable(&data->idle_rx_off_work, ps2_uart_idle_rx_off_work_handler);
+    k_work_init(&data->idle_rx_wake_work, ps2_uart_idle_rx_wake_work_handler);
+}
+
+#endif /* IS_ENABLED(CONFIG_PS2_UART_IDLE_RX_OFF) */
+
+// All SCL interrupts arrive here: they are for a write, or for the device
+// starting to send while the receiver is off.
+static void ps2_uart_scl_interrupt_handler(const struct device *dev, struct gpio_callback *cb,
+                                           uint32_t pins) {
+#if IS_ENABLED(CONFIG_PS2_UART_IDLE_RX_OFF)
+    if (atomic_get(&ps2_uart_data.idle_rx_off)) {
+        ps2_uart_idle_rx_wake_isr();
+        return;
+    }
+#endif /* IS_ENABLED(CONFIG_PS2_UART_IDLE_RX_OFF) */
+
+#if IS_ENABLED(CONFIG_PS2_UART_WRITE_MODE_BLOCKING)
+    ps2_uart_write_scl_interrupt_handler_blocking(dev, cb, pins);
+#else
+    ps2_uart_write_scl_interrupt_handler_async(dev, cb, pins);
+#endif /* IS_ENABLED(CONFIG_PS2_UART_WRITE_MODE_BLOCKING) */
+}
+
+/*
  * Zephyr PS/2 driver interface
  */
 static int ps2_uart_enable_callback(const struct device *dev);
@@ -1205,6 +1388,8 @@ static int ps2_uart_enable_callback(const struct device *dev) {
 
     ps2_uart_data_queue_empty();
 
+    ps2_uart_idle_rx_kick();
+
     return 0;
 }
 
@@ -1266,6 +1451,10 @@ static int ps2_uart_init(const struct device *dev) {
 
     // Init semaphore that waits for read after write
     k_sem_init(&data->write_awaits_resp_sem, 0, 1);
+
+#if IS_ENABLED(CONFIG_PS2_UART_IDLE_RX_OFF)
+    ps2_uart_idle_rx_init();
+#endif /* IS_ENABLED(CONFIG_PS2_UART_IDLE_RX_OFF) */
 
     err = ps2_uart_init_uart();
     if (err != 0) {
@@ -1336,13 +1525,8 @@ static int ps2_uart_init_gpio(void) {
     int err;
 
     // Interrupt for clock line
-#if IS_ENABLED(CONFIG_PS2_UART_WRITE_MODE_BLOCKING)
-    gpio_init_callback(&data->scl_cb_data, ps2_uart_write_scl_interrupt_handler_blocking,
+    gpio_init_callback(&data->scl_cb_data, ps2_uart_scl_interrupt_handler,
                        BIT(config->scl_gpio.pin));
-#else
-    gpio_init_callback(&data->scl_cb_data, ps2_uart_write_scl_interrupt_handler_async,
-                       BIT(config->scl_gpio.pin));
-#endif /* IS_ENABLED(CONFIG_PS2_UART_WRITE_MODE_BLOCKING) */
 
     err = gpio_add_callback(config->scl_gpio.port, &data->scl_cb_data);
     if (err) {

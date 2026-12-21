@@ -297,7 +297,8 @@ int zmk_mouse_ps2_settings_save();
  */
 
 #define MOUSE_PS2_GET_BIT(data, bit_pos) ((data >> bit_pos) & 0x1)
-#define MOUSE_PS2_SET_BIT(data, bit_val, bit_pos) (data |= (bit_val) << bit_pos)
+#define MOUSE_PS2_SET_BIT(data, bit_val, bit_pos)                                                  \
+    (data = ((data) & ~(1 << (bit_pos))) | (((bit_val) ? 1 : 0) << (bit_pos)))
 
 /*
  * Mouse Activity Packet Reading
